@@ -42,8 +42,11 @@ import org.json.JSONTokener;
 public class MainActivity extends Activity {
 
     private static final String HOME_URL = "https://x.com/home";
-    // Masaüstü Chrome kimliği: x.com'un tam web arayüzünü ve canlı yayın oynatıcısını verir.
-    private static final String USER_AGENT =
+    // Mobil görünüm hafiftir (Mi Box için varsayılan); masaüstü görünüm menüden seçilir.
+    private static final String UA_MOBILE =
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+                    + "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+    private static final String UA_DESKTOP =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     + "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
     private static final long BACK_EXIT_WINDOW_MS = 2000;
@@ -86,8 +89,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         cursor = new CursorView(this);
-        root.addView(cursor, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(cursor, new FrameLayout.LayoutParams(cursor.sizePx(), cursor.sizePx()));
 
         setContentView(root);
         hideSystemUi();
@@ -111,7 +113,8 @@ public class MainActivity extends Activity {
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
         s.setMediaPlaybackRequiresUserGesture(false);
-        s.setUserAgentString(USER_AGENT);
+        s.setUserAgentString(prefs.getBoolean("desktop", false) ? UA_DESKTOP : UA_MOBILE);
+        WebView.setWebContentsDebuggingEnabled(true);
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
         s.setBuiltInZoomControls(false);
@@ -136,12 +139,11 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageStarted(WebView v, String url, Bitmap favicon) {
-                applyZoom();
             }
 
             @Override
             public void onPageFinished(WebView v, String url) {
-                applyZoom();
+                if (zoom != 1f) applyZoom();
                 CookieManager.getInstance().flush();
             }
 
@@ -185,7 +187,10 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
-        if (menuOpen) return super.dispatchKeyEvent(e);
+        if (menuOpen) {
+            releaseKeys();
+            return super.dispatchKeyEvent(e);
+        }
 
         int code = e.getKeyCode();
         boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
@@ -268,16 +273,9 @@ public class MainActivity extends Activity {
             case KeyEvent.KEYCODE_DPAD_UP:
             case KeyEvent.KEYCODE_DPAD_DOWN:
             case KeyEvent.KEYCODE_DPAD_LEFT:
-            case KeyEvent.KEYCODE_DPAD_RIGHT: {
-                if (!down) return true;
-                float step = 16f + Math.min(e.getRepeatCount(), 25) * 4f;
-                float dx = code == KeyEvent.KEYCODE_DPAD_LEFT ? -step
-                        : code == KeyEvent.KEYCODE_DPAD_RIGHT ? step : 0f;
-                float dy = code == KeyEvent.KEYCODE_DPAD_UP ? -step
-                        : code == KeyEvent.KEYCODE_DPAD_DOWN ? step : 0f;
-                moveCursor(dx, dy);
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                setHeld(code, down);
                 return true;
-            }
             case KeyEvent.KEYCODE_DPAD_CENTER:
             case KeyEvent.KEYCODE_ENTER:
             case KeyEvent.KEYCODE_NUMPAD_ENTER:
@@ -298,15 +296,54 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- imleç
 
+    private boolean heldL, heldR, heldU, heldD, ticking;
+    private long heldSince;
+    private int tickCount;
+    private float scrollAcc;
+
+    private void setHeld(int code, boolean down) {
+        if (code == KeyEvent.KEYCODE_DPAD_LEFT) heldL = down;
+        else if (code == KeyEvent.KEYCODE_DPAD_RIGHT) heldR = down;
+        else if (code == KeyEvent.KEYCODE_DPAD_UP) heldU = down;
+        else if (code == KeyEvent.KEYCODE_DPAD_DOWN) heldD = down;
+        if ((heldL || heldR || heldU || heldD) && !ticking) {
+            ticking = true;
+            heldSince = SystemClock.uptimeMillis();
+            tickCount = 0;
+            ui.post(tick);
+        }
+    }
+
+    private void releaseKeys() {
+        heldL = heldR = heldU = heldD = false;
+    }
+
+    private final Runnable tick = new Runnable() {
+        @Override
+        public void run() {
+            if (!(heldL || heldR || heldU || heldD)) {
+                ticking = false;
+                return;
+            }
+            float el = (SystemClock.uptimeMillis() - heldSince) / 1000f;
+            float sp = Math.min(5f + el * 30f, 26f);
+            float dx = (heldR ? sp : 0f) - (heldL ? sp : 0f);
+            float dy = (heldD ? sp : 0f) - (heldU ? sp : 0f);
+            moveCursor(dx, dy);
+            ui.postDelayed(this, 16);
+        }
+    };
+
     private void moveCursor(float dx, float dy) {
-        float w = root.getWidth(), h = root.getHeight();
-        float maxX = w - 2f, maxY = h - 2f;
+        float maxX = root.getWidth() - 2f, maxY = root.getHeight() - 2f;
 
         // İmleç ekran kenarındayken aynı yöne basmaya devam etmek sayfayı kaydırır.
-        if (dy < 0 && cy <= 0f) {
-            scrollAtCursor(dy * 4f);
-        } else if (dy > 0 && cy >= maxY) {
-            scrollAtCursor(dy * 4f);
+        if ((dy < 0 && cy <= 0f) || (dy > 0 && cy >= maxY)) {
+            scrollAcc += dy * 3f;
+            if (++tickCount % 3 == 0) {
+                scrollAtCursor(scrollAcc);
+                scrollAcc = 0f;
+            }
         }
 
         cx = Math.max(0f, Math.min(maxX, cx + dx));
@@ -315,20 +352,22 @@ public class MainActivity extends Activity {
     }
 
     private void click() {
-        long t = SystemClock.uptimeMillis();
-        MotionEvent down = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, cx, cy, 0);
+        final long downTime = SystemClock.uptimeMillis();
+        final float x = cx, y = cy;
+        web.requestFocus();
+        MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0);
         down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
         web.dispatchTouchEvent(down);
         down.recycle();
 
         ui.postDelayed(() -> {
-            long t2 = SystemClock.uptimeMillis();
-            MotionEvent up = MotionEvent.obtain(t2, t2, MotionEvent.ACTION_UP, cx, cy, 0);
+            MotionEvent up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(),
+                    MotionEvent.ACTION_UP, x, y, 0);
             up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
             web.dispatchTouchEvent(up);
             up.recycle();
             ui.postDelayed(() -> checkEditable(false), 350);
-        }, 60);
+        }, 70);
     }
 
     // ---------------------------------------------------------------- metin girişi
@@ -387,7 +426,8 @@ public class MainActivity extends Activity {
         AlertDialog dlg = new AlertDialog.Builder(this)
                 .setTitle(kind.equals("password") ? "Şifre" : "Metin yaz")
                 .setView(input)
-                .setPositiveButton("Tamam", (d, w) -> injectText(input.getText().toString()))
+                .setPositiveButton("Tamam", (d, w) -> injectText(input.getText().toString(), false))
+                .setNeutralButton("Tamam ↵", (d, w) -> injectText(input.getText().toString(), true))
                 .setNegativeButton("İptal", null)
                 .setOnDismissListener(d -> menuOpen = false)
                 .create();
@@ -397,7 +437,7 @@ public class MainActivity extends Activity {
         input.requestFocus();
     }
 
-    private void injectText(String text) {
+    private void injectText(String text, final boolean pressEnter) {
         String q = JSONObject.quote(text);
         String js = "(function(t){var e=document.activeElement;if(!e)return;e.focus();"
                 + "if(e.isContentEditable){document.execCommand('selectAll',false,null);"
@@ -407,6 +447,14 @@ public class MainActivity extends Activity {
                 + "e.dispatchEvent(new Event('input',{bubbles:true}));"
                 + "e.dispatchEvent(new Event('change',{bubbles:true}));})(" + q + ")";
         web.evaluateJavascript(js, null);
+        if (pressEnter) {
+            web.requestFocus();
+            ui.postDelayed(() -> {
+                long t = SystemClock.uptimeMillis();
+                web.dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER, 0));
+                web.dispatchKeyEvent(new KeyEvent(t, t + 40, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER, 0));
+            }, 250);
+        }
     }
 
     /** İmlecin altındaki kaydırılabilir kutuyu (yoksa sayfayı) kaydırır. */
@@ -449,7 +497,9 @@ public class MainActivity extends Activity {
         final String[] items = {
                 "Metin yaz (seçili alana)",
                 "Ana sayfa", "Keşfet", "Bildirimler", "Adrese git…",
-                "Yakınlaştır (+)", "Uzaklaştır (−)", "Yenile", "Çıkış"
+                "Yakınlaştır (+)", "Uzaklaştır (−)", "Yenile",
+                prefs.getBoolean("desktop", false) ? "Mobil görünüme geç (hafif)" : "Masaüstü görünüme geç",
+                "Çıkış"
         };
         menuOpen = true;
         new AlertDialog.Builder(this)
@@ -464,12 +514,21 @@ public class MainActivity extends Activity {
                         case 5: setZoom(zoom + 0.1f); break;
                         case 6: setZoom(zoom - 0.1f); break;
                         case 7: web.reload(); break;
-                        case 8: finish(); break;
+                        case 8: toggleDesktop(); break;
+                        case 9: finish(); break;
                         default: break;
                     }
                 })
                 .setOnDismissListener(d -> menuOpen = false)
                 .show();
+    }
+
+    private void toggleDesktop() {
+        boolean desktop = !prefs.getBoolean("desktop", false);
+        prefs.edit().putBoolean("desktop", desktop).apply();
+        web.getSettings().setUserAgentString(desktop ? UA_DESKTOP : UA_MOBILE);
+        web.reload();
+        Toast.makeText(this, desktop ? "Masaüstü görünüm" : "Mobil görünüm", Toast.LENGTH_SHORT).show();
     }
 
     private void askUrl() {
@@ -507,7 +566,7 @@ public class MainActivity extends Activity {
 
     private void applyZoom() {
         web.evaluateJavascript(
-                "document.documentElement.style.zoom='" + zoom + "';", null);
+                "document.documentElement.style.zoom='" + (zoom == 1f ? "" : String.valueOf(zoom)) + "';", null);
     }
 
     // ---------------------------------------------------------------- yaşam döngüsü
@@ -537,6 +596,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        releaseKeys();
         CookieManager.getInstance().flush();
         // Arka plana geçince ses/video durur (canlı yayın sesi arkada çalmasın).
         web.onPause();
