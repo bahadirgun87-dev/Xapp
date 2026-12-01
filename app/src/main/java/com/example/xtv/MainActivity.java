@@ -18,6 +18,8 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
 import android.webkit.CookieManager;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
@@ -28,6 +30,9 @@ import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.Toast;
+
+import org.json.JSONObject;
+import org.json.JSONTokener;
 
 /**
  * Mi Box (Android TV) için x.com sarmalayıcısı.
@@ -69,7 +74,13 @@ public class MainActivity extends Activity {
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
 
-        web = new WebView(this);
+        web = new WebView(this) {
+            @Override
+            public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+                // Sanal klavye WebView'a bağlanmaz; yazma işini yerel metin kutusu yapar.
+                return null;
+            }
+        };
         setupWebView();
         root.addView(web, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -112,8 +123,8 @@ public class MainActivity extends Activity {
         cm.setAcceptThirdPartyCookies(web, true);
 
         web.setBackgroundColor(Color.BLACK);
-        web.setFocusable(false);
-        web.setFocusableInTouchMode(false);
+        web.setFocusable(true);
+        web.setFocusableInTouchMode(true);
 
         web.setWebViewClient(new WebViewClient() {
             @Override
@@ -316,7 +327,86 @@ public class MainActivity extends Activity {
             up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
             web.dispatchTouchEvent(up);
             up.recycle();
+            ui.postDelayed(() -> checkEditable(false), 350);
         }, 60);
+    }
+
+    // ---------------------------------------------------------------- metin girişi
+
+    /** Odaktaki alan düzenlenebilirse yerel metin kutusunu açar. */
+    private void checkEditable(final boolean manual) {
+        String js = "(function(){var e=document.activeElement;if(!e)return null;"
+                + "if(e.isContentEditable)return JSON.stringify({k:'rich',v:'',m:true});"
+                + "var g=e.tagName;"
+                + "if(g=='TEXTAREA')return JSON.stringify({k:'text',v:e.value,m:true});"
+                + "if(g=='INPUT'){var t=(e.type||'text').toLowerCase();"
+                + "if(['text','email','password','search','tel','url','number',''].indexOf(t)<0)return null;"
+                + "return JSON.stringify({k:t,v:e.value});}return null;})()";
+        web.evaluateJavascript(js, result -> {
+            try {
+                if (result == null || result.equals("null")) {
+                    if (manual) {
+                        Toast.makeText(this, "Önce bir yazı alanına tıklayın", Toast.LENGTH_SHORT).show();
+                    }
+                    return;
+                }
+                Object v = new JSONTokener(result).nextValue();
+                JSONObject o = new JSONObject((String) v);
+                showTextDialog(o.optString("k"), o.optString("v"), o.optBoolean("m"));
+            } catch (Exception ex) {
+                if (manual) Toast.makeText(this, "Alan okunamadı", Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    private void showTextDialog(String kind, String current, boolean multiline) {
+        if (menuOpen) return;
+        final EditText input = new EditText(this);
+        int type;
+        switch (kind) {
+            case "password":
+                type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD;
+                break;
+            case "email":
+                type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS;
+                break;
+            case "tel":
+            case "number":
+                type = InputType.TYPE_CLASS_PHONE;
+                break;
+            default:
+                type = InputType.TYPE_CLASS_TEXT;
+        }
+        if (multiline) type |= InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+        input.setInputType(type);
+        input.setText(current);
+        input.setSelection(input.getText().length());
+        input.setTextColor(Color.WHITE);
+
+        menuOpen = true;
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle(kind.equals("password") ? "Şifre" : "Metin yaz")
+                .setView(input)
+                .setPositiveButton("Tamam", (d, w) -> injectText(input.getText().toString()))
+                .setNegativeButton("İptal", null)
+                .setOnDismissListener(d -> menuOpen = false)
+                .create();
+        dlg.getWindow().setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        dlg.show();
+        input.requestFocus();
+    }
+
+    private void injectText(String text) {
+        String q = JSONObject.quote(text);
+        String js = "(function(t){var e=document.activeElement;if(!e)return;e.focus();"
+                + "if(e.isContentEditable){document.execCommand('selectAll',false,null);"
+                + "document.execCommand('insertText',false,t);return;}"
+                + "var p=e.tagName=='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;"
+                + "Object.getOwnPropertyDescriptor(p,'value').set.call(e,t);"
+                + "e.dispatchEvent(new Event('input',{bubbles:true}));"
+                + "e.dispatchEvent(new Event('change',{bubbles:true}));})(" + q + ")";
+        web.evaluateJavascript(js, null);
     }
 
     /** İmlecin altındaki kaydırılabilir kutuyu (yoksa sayfayı) kaydırır. */
@@ -357,6 +447,7 @@ public class MainActivity extends Activity {
 
     private void showMenu() {
         final String[] items = {
+                "Metin yaz (seçili alana)",
                 "Ana sayfa", "Keşfet", "Bildirimler", "Adrese git…",
                 "Yakınlaştır (+)", "Uzaklaştır (−)", "Yenile", "Çıkış"
         };
@@ -365,14 +456,15 @@ public class MainActivity extends Activity {
                 .setTitle("X TV  (yakınlaştırma %" + Math.round(zoom * 100) + ")")
                 .setItems(items, (dlg, which) -> {
                     switch (which) {
-                        case 0: web.loadUrl(HOME_URL); break;
-                        case 1: web.loadUrl("https://x.com/explore"); break;
-                        case 2: web.loadUrl("https://x.com/notifications"); break;
-                        case 3: askUrl(); break;
-                        case 4: setZoom(zoom + 0.1f); break;
-                        case 5: setZoom(zoom - 0.1f); break;
-                        case 6: web.reload(); break;
-                        case 7: finish(); break;
+                        case 0: ui.postDelayed(() -> checkEditable(true), 200); break;
+                        case 1: web.loadUrl(HOME_URL); break;
+                        case 2: web.loadUrl("https://x.com/explore"); break;
+                        case 3: web.loadUrl("https://x.com/notifications"); break;
+                        case 4: askUrl(); break;
+                        case 5: setZoom(zoom + 0.1f); break;
+                        case 6: setZoom(zoom - 0.1f); break;
+                        case 7: web.reload(); break;
+                        case 8: finish(); break;
                         default: break;
                     }
                 })
