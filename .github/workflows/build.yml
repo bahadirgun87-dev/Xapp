@@ -3,6 +3,8 @@ on:
   workflow_dispatch:
   push:
     branches: [ main, master ]
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -20,3 +22,10 @@ jobs:
         with:
           name: xtv-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+      - name: Release olarak yayınla
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk xtv.apk
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest xtv.apk --title "X TV (son sürüm)" --notes "Mi Box için APK. Commit: ${{ github.sha }}" --target ${{ github.sha }}
