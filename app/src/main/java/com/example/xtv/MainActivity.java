@@ -1,0 +1,467 @@
+package com.example.xtv;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.text.InputType;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.webkit.CookieManager;
+import android.webkit.RenderProcessGoneDetail;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.Toast;
+
+/**
+ * Mi Box (Android TV) için x.com sarmalayıcısı.
+ * Kumanda yön tuşları bir fare imlecini hareket ettirir, OK tuşu tıklar.
+ * Videolar ve canlı yayınlar tam ekran oynatılır; OK = oynat/duraklat, sol/sağ = ±10 sn.
+ */
+public class MainActivity extends Activity {
+
+    private static final String HOME_URL = "https://x.com/home";
+    // Masaüstü Chrome kimliği: x.com'un tam web arayüzünü ve canlı yayın oynatıcısını verir.
+    private static final String USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    + "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    private static final long BACK_EXIT_WINDOW_MS = 2000;
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+
+    private FrameLayout root;
+    private WebView web;
+    private CursorView cursor;
+    private SharedPreferences prefs;
+
+    private WebChromeClient chromeClient;
+    private View customView;
+    private WebChromeClient.CustomViewCallback customCallback;
+
+    private float cx, cy;
+    private float zoom = 1f;
+    private long lastBack;
+    private boolean menuOpen;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        prefs = getSharedPreferences("xtv", Context.MODE_PRIVATE);
+        zoom = prefs.getFloat("zoom", 1f);
+
+        root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+
+        web = new WebView(this);
+        setupWebView();
+        root.addView(web, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        cursor = new CursorView(this);
+        root.addView(cursor, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        setContentView(root);
+        hideSystemUi();
+
+        root.post(() -> {
+            cx = root.getWidth() / 2f;
+            cy = root.getHeight() / 2f;
+            cursor.setPosition(cx, cy);
+        });
+
+        if (savedInstanceState != null) {
+            web.restoreState(savedInstanceState);
+        } else {
+            web.loadUrl(HOME_URL);
+        }
+    }
+
+    private void setupWebView() {
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setDatabaseEnabled(true);
+        s.setMediaPlaybackRequiresUserGesture(false);
+        s.setUserAgentString(USER_AGENT);
+        s.setLoadWithOverviewMode(true);
+        s.setUseWideViewPort(true);
+        s.setBuiltInZoomControls(false);
+        s.setSupportZoom(false);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+
+        CookieManager cm = CookieManager.getInstance();
+        cm.setAcceptCookie(true);
+        cm.setAcceptThirdPartyCookies(web, true);
+
+        web.setBackgroundColor(Color.BLACK);
+        web.setFocusable(false);
+        web.setFocusableInTouchMode(false);
+
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                String scheme = req.getUrl().getScheme();
+                // intent:, twitter:, market: gibi uygulama yönlendirmelerini yok say.
+                return scheme == null || !(scheme.equals("http") || scheme.equals("https"));
+            }
+
+            @Override
+            public void onPageStarted(WebView v, String url, Bitmap favicon) {
+                applyZoom();
+            }
+
+            @Override
+            public void onPageFinished(WebView v, String url) {
+                applyZoom();
+                CookieManager.getInstance().flush();
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail d) {
+                // Render süreci çökerse (bellek azlığı) uygulamayı temiz yeniden başlat.
+                recreate();
+                return true;
+            }
+        });
+
+        chromeClient = new WebChromeClient() {
+            @Override
+            public void onShowCustomView(View view, CustomViewCallback cb) {
+                if (customView != null) {
+                    cb.onCustomViewHidden();
+                    return;
+                }
+                customView = view;
+                customCallback = cb;
+                view.setBackgroundColor(Color.BLACK);
+                root.addView(view, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                cursor.setVisibility(View.GONE);
+            }
+
+            @Override
+            public void onHideCustomView() {
+                if (customView == null) return;
+                root.removeView(customView);
+                customView = null;
+                if (customCallback != null) customCallback.onCustomViewHidden();
+                customCallback = null;
+                cursor.setVisibility(View.VISIBLE);
+            }
+        };
+        web.setWebChromeClient(chromeClient);
+    }
+
+    // ---------------------------------------------------------------- tuş yönetimi
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent e) {
+        if (menuOpen) return super.dispatchKeyEvent(e);
+
+        int code = e.getKeyCode();
+        boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+
+        if (code == KeyEvent.KEYCODE_BACK) {
+            if (!down) return true;
+            handleBack();
+            return true;
+        }
+
+        if (code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_SETTINGS
+                || code == KeyEvent.KEYCODE_TV_CONTENTS_MENU) {
+            if (down && e.getRepeatCount() == 0) showMenu();
+            return true;
+        }
+
+        if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || code == KeyEvent.KEYCODE_MEDIA_PLAY
+                || code == KeyEvent.KEYCODE_MEDIA_PAUSE) {
+            if (down) togglePlayback();
+            return true;
+        }
+        if (code == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD) {
+            if (down) seek(10);
+            return true;
+        }
+        if (code == KeyEvent.KEYCODE_MEDIA_REWIND) {
+            if (down) seek(-10);
+            return true;
+        }
+
+        if (customView != null) return handleFullscreenKey(e, code, down);
+        return handleCursorKey(e, code, down);
+    }
+
+    private void handleBack() {
+        if (customView != null) {
+            web.evaluateJavascript(
+                    "if(document.fullscreenElement){document.exitFullscreen();}", null);
+            // Bazı sayfalar exitFullscreen'e yanıt vermez; garanti için doğrudan kapat.
+            ui.postDelayed(() -> {
+                if (customView != null) {
+                    chromeClient.onHideCustomView();
+                }
+            }, 300);
+            return;
+        }
+        if (web.canGoBack()) {
+            web.goBack();
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (now - lastBack < BACK_EXIT_WINDOW_MS) {
+            finish();
+        } else {
+            lastBack = now;
+            Toast.makeText(this, "Çıkmak için tekrar Geri'ye basın", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private boolean handleFullscreenKey(KeyEvent e, int code, boolean down) {
+        if (!down) return true;
+        switch (code) {
+            case KeyEvent.KEYCODE_DPAD_CENTER:
+            case KeyEvent.KEYCODE_ENTER:
+                togglePlayback();
+                return true;
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                seek(-10);
+                return true;
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                seek(10);
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    private boolean handleCursorKey(KeyEvent e, int code, boolean down) {
+        switch (code) {
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_DPAD_RIGHT: {
+                if (!down) return true;
+                float step = 16f + Math.min(e.getRepeatCount(), 25) * 4f;
+                float dx = code == KeyEvent.KEYCODE_DPAD_LEFT ? -step
+                        : code == KeyEvent.KEYCODE_DPAD_RIGHT ? step : 0f;
+                float dy = code == KeyEvent.KEYCODE_DPAD_UP ? -step
+                        : code == KeyEvent.KEYCODE_DPAD_DOWN ? step : 0f;
+                moveCursor(dx, dy);
+                return true;
+            }
+            case KeyEvent.KEYCODE_DPAD_CENTER:
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_NUMPAD_ENTER:
+                if (down && e.getRepeatCount() == 0) click();
+                return true;
+            case KeyEvent.KEYCODE_PAGE_UP:
+            case KeyEvent.KEYCODE_CHANNEL_UP:
+                if (down) scrollAtCursor(-600);
+                return true;
+            case KeyEvent.KEYCODE_PAGE_DOWN:
+            case KeyEvent.KEYCODE_CHANNEL_DOWN:
+                if (down) scrollAtCursor(600);
+                return true;
+            default:
+                return super.dispatchKeyEvent(e);
+        }
+    }
+
+    // ---------------------------------------------------------------- imleç
+
+    private void moveCursor(float dx, float dy) {
+        float w = root.getWidth(), h = root.getHeight();
+        float maxX = w - 2f, maxY = h - 2f;
+
+        // İmleç ekran kenarındayken aynı yöne basmaya devam etmek sayfayı kaydırır.
+        if (dy < 0 && cy <= 0f) {
+            scrollAtCursor(dy * 4f);
+        } else if (dy > 0 && cy >= maxY) {
+            scrollAtCursor(dy * 4f);
+        }
+
+        cx = Math.max(0f, Math.min(maxX, cx + dx));
+        cy = Math.max(0f, Math.min(maxY, cy + dy));
+        cursor.setPosition(cx, cy);
+    }
+
+    private void click() {
+        long t = SystemClock.uptimeMillis();
+        MotionEvent down = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, cx, cy, 0);
+        down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        web.dispatchTouchEvent(down);
+        down.recycle();
+
+        ui.postDelayed(() -> {
+            long t2 = SystemClock.uptimeMillis();
+            MotionEvent up = MotionEvent.obtain(t2, t2, MotionEvent.ACTION_UP, cx, cy, 0);
+            up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            web.dispatchTouchEvent(up);
+            up.recycle();
+        }, 60);
+    }
+
+    /** İmlecin altındaki kaydırılabilir kutuyu (yoksa sayfayı) kaydırır. */
+    private void scrollAtCursor(float deltaPx) {
+        float d = getResources().getDisplayMetrics().density;
+        String js = "(function(x,y,dy){var e=document.elementFromPoint(x,y);"
+                + "while(e&&e!==document.body&&e!==document.documentElement){"
+                + "var s=getComputedStyle(e);"
+                + "if((s.overflowY=='auto'||s.overflowY=='scroll')&&e.scrollHeight>e.clientHeight){"
+                + "e.scrollTop+=dy;return;}e=e.parentElement;}"
+                + "window.scrollBy(0,dy);})(" + (cx / d) + "," + (cy / d) + "," + (deltaPx / d) + ")";
+        web.evaluateJavascript(js, null);
+    }
+
+    // ---------------------------------------------------------------- video denetimi
+
+    private void togglePlayback() {
+        web.evaluateJavascript(
+                "(function(){var v=document.fullscreenElement&&document.fullscreenElement.querySelector"
+                        + "?document.fullscreenElement.querySelector('video'):null;"
+                        + "if(!v){var a=document.querySelectorAll('video');"
+                        + "for(var i=0;i<a.length;i++){if(!a[i].paused){v=a[i];break;}}"
+                        + "if(!v)v=a[0];}"
+                        + "if(v){if(v.paused){v.play();}else{v.pause();}}})()", null);
+    }
+
+    private void seek(int seconds) {
+        web.evaluateJavascript(
+                "(function(){var v=document.fullscreenElement&&document.fullscreenElement.querySelector"
+                        + "?document.fullscreenElement.querySelector('video'):null;"
+                        + "if(!v){var a=document.querySelectorAll('video');"
+                        + "for(var i=0;i<a.length;i++){if(!a[i].paused){v=a[i];break;}}}"
+                        + "if(v&&isFinite(v.duration)){v.currentTime=Math.max(0,v.currentTime+(" + seconds + "));}"
+                        + "})()", null);
+    }
+
+    // ---------------------------------------------------------------- menü
+
+    private void showMenu() {
+        final String[] items = {
+                "Ana sayfa", "Keşfet", "Bildirimler", "Adrese git…",
+                "Yakınlaştır (+)", "Uzaklaştır (−)", "Yenile", "Çıkış"
+        };
+        menuOpen = true;
+        new AlertDialog.Builder(this)
+                .setTitle("X TV  (yakınlaştırma %" + Math.round(zoom * 100) + ")")
+                .setItems(items, (dlg, which) -> {
+                    switch (which) {
+                        case 0: web.loadUrl(HOME_URL); break;
+                        case 1: web.loadUrl("https://x.com/explore"); break;
+                        case 2: web.loadUrl("https://x.com/notifications"); break;
+                        case 3: askUrl(); break;
+                        case 4: setZoom(zoom + 0.1f); break;
+                        case 5: setZoom(zoom - 0.1f); break;
+                        case 6: web.reload(); break;
+                        case 7: finish(); break;
+                        default: break;
+                    }
+                })
+                .setOnDismissListener(d -> menuOpen = false)
+                .show();
+    }
+
+    private void askUrl() {
+        final EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
+        input.setHint("https://x.com/i/broadcasts/…");
+        menuOpen = true;
+        new AlertDialog.Builder(this)
+                .setTitle("Adrese git")
+                .setView(input)
+                .setPositiveButton("Git", (d, w) -> {
+                    String u = input.getText().toString().trim();
+                    if (u.isEmpty()) return;
+                    if (!u.startsWith("http")) u = "https://" + u;
+                    Uri uri = Uri.parse(u);
+                    String host = uri.getHost();
+                    if (host != null && (host.equals("x.com") || host.endsWith(".x.com")
+                            || host.equals("twitter.com") || host.endsWith(".twitter.com"))) {
+                        web.loadUrl(u);
+                    } else {
+                        Toast.makeText(this, "Yalnızca x.com adresleri açılır", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("İptal", null)
+                .setOnDismissListener(d -> menuOpen = false)
+                .show();
+    }
+
+    private void setZoom(float z) {
+        zoom = Math.max(0.5f, Math.min(2f, z));
+        prefs.edit().putFloat("zoom", zoom).apply();
+        applyZoom();
+        Toast.makeText(this, "Yakınlaştırma %" + Math.round(zoom * 100), Toast.LENGTH_SHORT).show();
+    }
+
+    private void applyZoom() {
+        web.evaluateJavascript(
+                "document.documentElement.style.zoom='" + zoom + "';", null);
+    }
+
+    // ---------------------------------------------------------------- yaşam döngüsü
+
+    private void hideSystemUi() {
+        getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULL_SCREEN
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) hideSystemUi();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        web.saveState(out);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        CookieManager.getInstance().flush();
+        // Arka plana geçince ses/video durur (canlı yayın sesi arkada çalmasın).
+        web.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        web.onResume();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (web != null) {
+            root.removeView(web);
+            web.destroy();
+        }
+        super.onDestroy();
+    }
+}
